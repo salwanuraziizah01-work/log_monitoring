@@ -109,8 +109,8 @@ function formatDaysHours(int $seconds): string {
     return "{$hours} jam";
 }
 
-function sanitizeCsvCell(string $value): string {
-    if ($value !== '' && preg_match('/^[=+\-@\t\r]/', $value)) {
+function sanitizeSpreadsheetText(string $value): string {
+    if ($value !== '' && preg_match('/^[=+@\t\r]|^-.+/', $value)) {
         return "'" . $value;
     }
     return $value;
@@ -126,9 +126,232 @@ function buildQueryUrl(array $overrides = []): string {
     return '?' . http_build_query($params);
 }
 
+// =========================================================================
+// GENERATOR FILE EXCEL (.XLSX) MURNI PHP (MENGGUNAKAN ZIPARCHIVE)
+// =========================================================================
+function xlsxColLetter(int $colIndex): string {
+    $letter = '';
+    while ($colIndex > 0) {
+        $mod      = ($colIndex - 1) % 26;
+        $letter   = chr(65 + $mod) . $letter;
+        $colIndex = intdiv($colIndex - 1, 26);
+    }
+    return $letter;
+}
+
+function xlsxXmlEscape(string $str): string {
+    $clean = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $str);
+    return htmlspecialchars($clean ?? '', ENT_XML1 | ENT_QUOTES, 'UTF-8');
+}
+
+function xlsxSanitizeSheetName(string $name, int $fallbackIndex): string {
+    $clean = preg_replace('/[\\\\\/\?\*\[\]\:]/', ' ', $name);
+    $clean = trim(preg_replace('/\s+/', ' ', $clean ?? ''));
+    if ($clean === '') {
+        $clean = 'Sheet' . $fallbackIndex;
+    }
+    return mb_substr($clean, 0, 31);
+}
+
+/**
+ * Membangun dan mengirim file .xlsx multi-sheet langsung ke browser.
+ * Format $sheets: [ ['name' => 'Nama Sheet', 'headers' => [...], 'rows' => [[...], ...]], ... ]
+ */
+function outputXlsxDownload(string $filename, array $sheets): void {
+    if (!class_exists('ZipArchive')) {
+        http_response_code(500);
+        header('Content-Type: text/plain; charset=UTF-8');
+        echo "Ekstensi PHP ZipArchive belum aktif. Di Laragon, aktifkan lewat: Menu > PHP > Extensions > zip, lalu reload Apache.";
+        exit;
+    }
+
+    $tmpFile = tempnam(sys_get_temp_dir(), 'pwr_xlsx_');
+    $zip     = new ZipArchive();
+    if ($zip->open($tmpFile, ZipArchive::OVERWRITE) !== true) {
+        http_response_code(500);
+        header('Content-Type: text/plain; charset=UTF-8');
+        echo "Gagal membuat file sementara untuk ekspor .xlsx.";
+        exit;
+    }
+
+    $nsMain   = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    $nsRelDoc = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    $nsRelPkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+
+    $sheetOverrides = '';
+    $workbookSheets = '';
+    $workbookRels   = '';
+
+    foreach ($sheets as $idx => $sheet) {
+        $sheetNum  = $idx + 1;
+        $sheetName = xlsxSanitizeSheetName($sheet['name'] ?? "Sheet{$sheetNum}", $sheetNum);
+        $headers   = $sheet['headers'] ?? [];
+        $rows      = $sheet['rows'] ?? [];
+        $colCount  = count($headers);
+
+        $sheetOverrides .= '<Override PartName="/xl/worksheets/sheet' . $sheetNum . '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>';
+        $workbookSheets .= '<sheet name="' . xlsxXmlEscape($sheetName) . '" sheetId="' . $sheetNum . '" r:id="rId' . $sheetNum . '"/>';
+        $workbookRels   .= '<Relationship Id="rId' . $sheetNum . '" Type="' . $nsRelDoc . '/worksheet" Target="worksheets/sheet' . $sheetNum . '.xml"/>';
+
+        // Hitung lebar kolom otomatis
+        $colWidths = [];
+        for ($c = 0; $c < $colCount; $c++) {
+            $colWidths[$c] = max(12, mb_strlen((string)$headers[$c]) + 4);
+        }
+
+        // Bangun baris header
+        $sheetRowsXml = '<row r="1" ht="22" customHeight="1">';
+        foreach ($headers as $c => $hVal) {
+            $ref = xlsxColLetter($c + 1) . '1';
+            $sheetRowsXml .= '<c r="' . $ref . '" s="1" t="inlineStr"><is><t xml:space="preserve">'
+                . xlsxXmlEscape((string)$hVal) . '</t></is></c>';
+        }
+        $sheetRowsXml .= '</row>';
+
+        // Bangun baris data
+        $rowNum = 2;
+        foreach ($rows as $row) {
+            $sheetRowsXml .= '<row r="' . $rowNum . '">';
+            foreach ($row as $c => $val) {
+                $ref = xlsxColLetter($c + 1) . $rowNum;
+                if (is_int($val)) {
+                    $len = strlen((string)$val) + 3;
+                    if (!isset($colWidths[$c]) || $len > $colWidths[$c]) {
+                        $colWidths[$c] = min(55, $len);
+                    }
+                    $sheetRowsXml .= '<c r="' . $ref . '" s="3"><v>' . $val . '</v></c>';
+                } elseif (is_float($val)) {
+                    $formatted = number_format($val, 2, '.', '');
+                    $len       = strlen($formatted) + 3;
+                    if (!isset($colWidths[$c]) || $len > $colWidths[$c]) {
+                        $colWidths[$c] = min(55, $len);
+                    }
+                    $sheetRowsXml .= '<c r="' . $ref . '" s="2"><v>' . $formatted . '</v></c>';
+                } else {
+                    $text = sanitizeSpreadsheetText((string)$val);
+                    $len  = min(55, mb_strlen($text) + 3);
+                    if (!isset($colWidths[$c]) || $len > $colWidths[$c]) {
+                        $colWidths[$c] = $len;
+                    }
+                    $sheetRowsXml .= '<c r="' . $ref . '" s="0" t="inlineStr"><is><t xml:space="preserve">'
+                        . xlsxXmlEscape($text) . '</t></is></c>';
+                }
+            }
+            $sheetRowsXml .= '</row>';
+            $rowNum++;
+        }
+
+        $colsXml = '';
+        if ($colCount > 0) {
+            $colsXml = '<cols>';
+            foreach ($colWidths as $c => $w) {
+                $colIdx  = $c + 1;
+                $colsXml .= '<col min="' . $colIdx . '" max="' . $colIdx . '" width="' . min(55, max(10, $w)) . '" customWidth="1"/>';
+            }
+            $colsXml .= '</cols>';
+        }
+
+        $lastRow    = max(1, $rowNum - 1);
+        $autoFilter = $colCount > 0
+            ? '<autoFilter ref="A1:' . xlsxColLetter($colCount) . $lastRow . '"/>'
+            : '';
+
+        $worksheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            . '<worksheet xmlns="' . $nsMain . '">'
+            . '<sheetViews><sheetView workbookViewId="0">'
+            . '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+            . '</sheetView></sheetViews>'
+            . '<sheetFormatPr defaultRowHeight="18"/>'
+            . $colsXml
+            . '<sheetData>' . $sheetRowsXml . '</sheetData>'
+            . $autoFilter
+            . '</worksheet>';
+
+        $zip->addFromString("xl/worksheets/sheet{$sheetNum}.xml", $worksheetXml);
+    }
+
+    $styleRelId    = count($sheets) + 1;
+    $workbookRels .= '<Relationship Id="rId' . $styleRelId . '" Type="' . $nsRelDoc . '/styles" Target="styles.xml"/>';
+
+    $contentTypesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        . '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        . '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        . '<Default Extension="xml" ContentType="application/xml"/>'
+        . '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        . '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        . $sheetOverrides
+        . '</Types>';
+
+    $rootRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        . '<Relationships xmlns="' . $nsRelPkg . '">'
+        . '<Relationship Id="rId1" Type="' . $nsRelDoc . '/officeDocument" Target="xl/workbook.xml"/>'
+        . '</Relationships>';
+
+    $workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        . '<workbook xmlns="' . $nsMain . '" xmlns:r="' . $nsRelDoc . '">'
+        . '<sheets>' . $workbookSheets . '</sheets>'
+        . '</workbook>';
+
+    $workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        . '<Relationships xmlns="' . $nsRelPkg . '">'
+        . $workbookRels
+        . '</Relationships>';
+
+    $stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        . '<styleSheet xmlns="' . $nsMain . '">'
+        . '<fonts count="2">'
+        . '<font><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>'
+        . '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+        . '</fonts>'
+        . '<fills count="3">'
+        . '<fill><patternFill patternType="none"/></fill>'
+        . '<fill><patternFill patternType="gray125"/></fill>'
+        . '<fill><patternFill patternType="solid"><fgColor rgb="FF1E293B"/><bgColor indexed="64"/></patternFill></fill>'
+        . '</fills>'
+        . '<borders count="2">'
+        . '<border><left/><right/><top/><bottom/><diagonal/></border>'
+        . '<border>'
+        . '<left style="thin"><color rgb="FFCBD5E1"/></left>'
+        . '<right style="thin"><color rgb="FFCBD5E1"/></right>'
+        . '<top style="thin"><color rgb="FFCBD5E1"/></top>'
+        . '<bottom style="thin"><color rgb="FFCBD5E1"/></bottom>'
+        . '<diagonal/>'
+        . '</border>'
+        . '</borders>'
+        . '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        . '<cellXfs count="4">'
+        . '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top"/></xf>'
+        . '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+        . '<xf numFmtId="2" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment vertical="top"/></xf>'
+        . '<xf numFmtId="1" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment vertical="top"/></xf>'
+        . '</cellXfs>'
+        . '</styleSheet>';
+
+    $zip->addFromString('[Content_Types].xml', $contentTypesXml);
+    $zip->addFromString('_rels/.rels', $rootRelsXml);
+    $zip->addFromString('xl/workbook.xml', $workbookXml);
+    $zip->addFromString('xl/_rels/workbook.xml.rels', $workbookRelsXml);
+    $zip->addFromString('xl/styles.xml', $stylesXml);
+    $zip->close();
+
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+
+    header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    header('Content-Disposition: attachment; filename="' . $filename . '"');
+    header('Content-Length: ' . filesize($tmpFile));
+    header('Cache-Control: max-age=0');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+
+    readfile($tmpFile);
+    @unlink($tmpFile);
+    exit;
+}
+
 /**
  * Memindai N file log terakhir untuk mengetahui kapan terakhir setiap PC melapor.
- * Penting agar PC yang mati/offline berhari-hari tetap terdeteksi meski di mode Harian.
  */
 function scanRecentHostLastSeen(string $logDir, array $availableDates, int $limitFiles = 30): array {
     $knownHosts = [];
@@ -458,7 +681,7 @@ ksort($hostsList);
 
 // Ringkasan akumulasi per PC untuk periode terpilih + pelacakan durasi nyala berturut-turut
 $pcSummary       = [];
-$activeOnStreaks = []; // Pelacak segmen ON lintas hari per host
+$activeOnStreaks = [];
 
 foreach (array_keys($hostsInPeriod) as $host) {
     $pcSummary[$host] = [
@@ -486,7 +709,6 @@ foreach (array_keys($hostsInPeriod) as $host) {
 
 foreach ($dailyResults as $d => $res) {
     if (!$res['has_file']) {
-        // File log hari ini tidak ada -> putus streak nyala lintas hari
         foreach ($activeOnStreaks as $h => $_) {
             $activeOnStreaks[$h] = null;
         }
@@ -519,7 +741,6 @@ foreach ($dailyResults as $d => $res) {
                 $pc['segments'] = $dayPc['segments'];
             }
 
-            // Gabungkan segmen 'on' berturut-turut (termasuk yang menyambung melewati 00:00 antar hari)
             foreach ($dayPc['segments'] as $seg) {
                 if ($seg['state'] === 'on') {
                     if ($activeOnStreaks[$host] !== null && $activeOnStreaks[$host]['end'] === $seg['start']) {
@@ -543,7 +764,6 @@ foreach ($dailyResults as $d => $res) {
                 }
             }
         } else {
-            // PC tidak melapor di hari yang ada file lognya -> dianggap mati & putus streak
             $pc['off_sec'] += $res['elapsed_sec'];
             $activeOnStreaks[$host] = null;
         }
@@ -559,7 +779,6 @@ $maxOnThresholdSec = $maxOnHours * 3600;
 $staleThresholdSec = $staleReportDays * 86400;
 $alertsList        = [];
 
-// 1 & 2. Cek Nyala Terlalu Lama Berturut-turut & Sering Crash (untuk PC di periode terpilih)
 foreach ($pcSummary as $host => &$pc) {
     if ($pc['max_on_streak_sec'] >= $maxOnThresholdSec) {
         $isCritical = $pc['max_on_streak_sec'] >= (int)round($maxOnThresholdSec * 1.5);
@@ -602,7 +821,6 @@ foreach ($pcSummary as $host => &$pc) {
 }
 unset($pc);
 
-// 3. Cek PC yang Belum Melapor dalam Beberapa Hari Terakhir (dari seluruh PC yang pernah dikenal)
 foreach ($knownHostsLastSeen as $host => $info) {
     $elapsedSinceReport = max(0, $nowTs - $info['last_report_ts']);
     if ($elapsedSinceReport >= $staleThresholdSec) {
@@ -627,7 +845,6 @@ foreach ($knownHostsLastSeen as $host => $info) {
     }
 }
 
-// Urutkan alert: danger dulu, lalu warning, lalu stale, kemudian alfabetis hostname
 $severityRank = ['danger' => 1, 'warning' => 2, 'stale' => 3];
 usort($alertsList, function ($a, $b) use ($severityRank) {
     $ra = $severityRank[$a['severity']] ?? 9;
@@ -647,12 +864,10 @@ foreach ($alertsList as $al) {
     }
 }
 
-// Terapkan filter Hostname pada ringkasan & diagram
 $filteredPcSummary = array_filter($pcSummary, function ($pc) use ($selectedHost) {
     return $selectedHost === '' || $pc['hostname'] === $selectedHost;
 });
 
-// Terapkan filter Hostname & Kategori pada tabel detail event
 $filteredEvents = array_values(array_filter($allUniqueEvents, function ($ev) use ($selectedHost, $selectedCat) {
     if ($selectedHost !== '' && $ev['hostname'] !== $selectedHost) return false;
     if ($selectedCat !== '' && $ev['meta']['cat'] !== $selectedCat) return false;
@@ -662,103 +877,135 @@ $filteredEvents = array_values(array_filter($allUniqueEvents, function ($ev) use
 usort($filteredEvents, fn($a, $b) => strcmp($b['time'], $a['time']));
 
 // =========================================================================
-// EKSPOR CSV (DIJALANKAN SEBELUM OUTPUT HTML)
+// EKSPOR EXCEL (.XLSX) SEBELUM OUTPUT HTML
 // =========================================================================
 if ($exportType === 'summary' || $exportType === 'events') {
     $hostSuffix = $selectedHost !== '' ? '_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $selectedHost) : '';
-    $filename   = "powerlog_{$exportType}_{$exportSlug}{$hostSuffix}.csv";
-
-    header('Content-Type: text/csv; charset=UTF-8');
-    header('Content-Disposition: attachment; filename="' . $filename . '"');
-    header('Pragma: no-cache');
-    header('Expires: 0');
-
-    $out = fopen('php://output', 'w');
-    fwrite($out, "\xEF\xBB\xBF");
+    $filename   = "powerlog_{$exportType}_{$exportSlug}{$hostSuffix}.xlsx";
 
     if ($exportType === 'summary') {
-        fputcsv($out, [
-            'Periode',
-            'Hostname',
-            'IP Klien',
-            'Hari Melapor',
-            'Total Hari Log',
-            'Durasi Nyala (Jam)',
-            'Durasi Nyala',
-            'Nyala Terlama Berturut-turut (Jam)',
-            'Rata-rata Nyala/Hari (Jam)',
-            'Durasi Sleep (Jam)',
-            'Durasi Sleep',
-            'Durasi Mati (Jam)',
-            'Durasi Mati',
-            'Persentase Nyala (%)',
-            'Total Event',
-            'Jumlah Crash',
-            'Terakhir Push Log',
-            'Aktivitas Terakhir',
-            'Status Terakhir',
-            'Status Peringatan',
-        ]);
-
+        $summaryRows = [];
         foreach ($filteredPcSummary as $pc) {
             $pcTotal    = $pc['on_sec'] + $pc['sleep_sec'] + $pc['off_sec'];
-            $onPct      = $pcTotal > 0 ? round(($pc['on_sec'] / $pcTotal) * 100, 1) : 0;
-            $avgOnHr    = $daysWithFiles > 0 ? round(($pc['on_sec'] / $daysWithFiles) / 3600, 2) : 0;
+            $onPct      = $pcTotal > 0 ? round(($pc['on_sec'] / $pcTotal) * 100, 1) : 0.0;
+            $avgOnHr    = $daysWithFiles > 0 ? round(($pc['on_sec'] / $daysWithFiles) / 3600, 2) : 0.0;
             $alertTexts = !empty($pc['alerts'])
                 ? implode('; ', array_map(fn($a) => $a['type_label'] . ' (' . $a['short'] . ')', $pc['alerts']))
                 : 'Normal';
 
-            fputcsv($out, [
+            $summaryRows[] = [
                 $periodLabel,
-                sanitizeCsvCell($pc['hostname']),
+                $pc['hostname'],
                 $pc['client_ip'],
-                $pc['days_reported'],
-                $daysWithFiles,
-                round($pc['on_sec'] / 3600, 2),
+                (int)$pc['days_reported'],
+                (int)$daysWithFiles,
+                (float)round($pc['on_sec'] / 3600, 2),
                 formatDuration($pc['on_sec']),
-                round($pc['max_on_streak_sec'] / 3600, 2),
-                $avgOnHr,
-                round($pc['sleep_sec'] / 3600, 2),
+                (float)round($pc['max_on_streak_sec'] / 3600, 2),
+                (float)$avgOnHr,
+                (float)round($pc['sleep_sec'] / 3600, 2),
                 formatDuration($pc['sleep_sec']),
-                round($pc['off_sec'] / 3600, 2),
+                (float)round($pc['off_sec'] / 3600, 2),
                 formatDuration($pc['off_sec']),
-                $onPct,
-                $pc['event_count'],
-                $pc['crash_count'],
+                (float)$onPct,
+                (int)$pc['event_count'],
+                (int)$pc['crash_count'],
                 $pc['last_report'] ?: '-',
                 $pc['last_time'] ?? '-',
-                sanitizeCsvCell($pc['last_status']),
-                sanitizeCsvCell($alertTexts),
-            ]);
+                $pc['last_status'],
+                $alertTexts,
+            ];
         }
+
+        $alertRows = [];
+        $sevLabel  = ['danger' => 'Kritis', 'warning' => 'Peringatan', 'stale' => 'Pasif'];
+        foreach ($alertsList as $al) {
+            $alertRows[] = [
+                $periodLabel,
+                $al['hostname'],
+                $al['client_ip'],
+                $al['type_label'],
+                $sevLabel[$al['severity']] ?? $al['severity'],
+                $al['short'],
+                $al['detail'],
+            ];
+        }
+
+        $sheets = [
+            [
+                'name'    => 'Rekap Per PC',
+                'headers' => [
+                    'Periode',
+                    'Hostname',
+                    'IP Klien',
+                    'Hari Melapor',
+                    'Total Hari Log',
+                    'Durasi Nyala (Jam)',
+                    'Durasi Nyala',
+                    'Nyala Terlama Berturut-turut (Jam)',
+                    'Rata-rata Nyala/Hari (Jam)',
+                    'Durasi Sleep (Jam)',
+                    'Durasi Sleep',
+                    'Durasi Mati (Jam)',
+                    'Durasi Mati',
+                    'Persentase Nyala (%)',
+                    'Total Event',
+                    'Jumlah Crash',
+                    'Terakhir Push Log',
+                    'Aktivitas Terakhir',
+                    'Status Terakhir',
+                    'Status Peringatan',
+                ],
+                'rows'    => $summaryRows,
+            ],
+            [
+                'name'    => 'Daftar Peringatan',
+                'headers' => [
+                    'Periode',
+                    'Hostname',
+                    'IP Klien',
+                    'Jenis Peringatan',
+                    'Tingkat',
+                    'Ringkasan',
+                    'Detail',
+                ],
+                'rows'    => $alertRows,
+            ],
+        ];
+
+        outputXlsxDownload($filename, $sheets);
     } else {
-        fputcsv($out, [
-            'Waktu Event',
-            'Hostname',
-            'IP Klien',
-            'Event ID',
-            'Kategori',
-            'Status',
-            'Provider',
-            'Keterangan',
-        ]);
-
+        $eventRows = [];
         foreach ($filteredEvents as $ev) {
-            fputcsv($out, [
+            $eventRows[] = [
                 $ev['time'],
-                sanitizeCsvCell($ev['hostname']),
+                $ev['hostname'],
                 $ev['ip'],
-                $ev['event_id'],
+                (int)$ev['event_id'],
                 $ev['meta']['cat'],
-                sanitizeCsvCell($ev['meta']['label']),
-                sanitizeCsvCell($ev['provider']),
-                sanitizeCsvCell($ev['message']),
-            ]);
+                $ev['meta']['label'],
+                $ev['provider'],
+                $ev['message'],
+            ];
         }
-    }
 
-    fclose($out);
-    exit;
+        outputXlsxDownload($filename, [
+            [
+                'name'    => 'Detail Log Event',
+                'headers' => [
+                    'Waktu Event',
+                    'Hostname',
+                    'IP Klien',
+                    'Event ID',
+                    'Kategori',
+                    'Status',
+                    'Provider',
+                    'Keterangan',
+                ],
+                'rows'    => $eventRows,
+            ],
+        ]);
+    }
 }
 
 // =========================================================================
@@ -841,7 +1088,6 @@ $chartPayload = array_values(array_map(fn($d) => [
     'off_sec'   => $d['off_sec'],
 ], $powerDurations));
 
-// Statistik KPI
 $totalPC       = count($filteredPcSummary);
 $totalOnAllSec = array_sum(array_column($filteredPcSummary, 'on_sec'));
 $avgOnPerPcSec = $totalPC > 0 ? (int)round($totalOnAllSec / $totalPC) : 0;
@@ -975,10 +1221,10 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
         </div>
         <div class="export-actions">
             <a class="btn btn-green" href="<?= e(buildQueryUrl(['export' => 'summary'])) ?>">
-                &#11015; Ekspor Rekap CSV
+                &#11015; Ekspor Rekap (.xlsx)
             </a>
             <a class="btn btn-outline" href="<?= e(buildQueryUrl(['export' => 'events'])) ?>">
-                &#11015; Ekspor Detail Event CSV
+                &#11015; Ekspor Detail Event (.xlsx)
             </a>
         </div>
     </div>
@@ -1274,7 +1520,7 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
         <div class="card-header">
             <h2>Rekap Aktivitas per PC</h2>
             <a class="btn btn-outline" href="<?= e(buildQueryUrl(['export' => 'summary'])) ?>">
-                &#11015; Unduh Tabel Rekap (CSV)
+                &#11015; Unduh Tabel Rekap (.xlsx)
             </a>
         </div>
         <div class="table-wrap">
@@ -1383,13 +1629,13 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
         <div class="card-header">
             <h2>Detail Log Event (<?= number_format(count($filteredEvents)) ?> baris)</h2>
             <a class="btn btn-outline" href="<?= e(buildQueryUrl(['export' => 'events'])) ?>">
-                &#11015; Unduh Detail Event (CSV)
+                &#11015; Unduh Detail Event (.xlsx)
             </a>
         </div>
 
         <?php if (count($filteredEvents) > $maxDisplayEvents): ?>
             <div class="notice">
-                Menampilkan <?= number_format($maxDisplayEvents) ?> event terbaru dari total <?= number_format(count($filteredEvents)) ?> event agar halaman tetap ringan. Gunakan tombol <strong>Unduh Detail Event (CSV)</strong> untuk mengekspor seluruh baris.
+                Menampilkan <?= number_format($maxDisplayEvents) ?> event terbaru dari total <?= number_format(count($filteredEvents)) ?> event agar halaman tetap ringan. Gunakan tombol <strong>Unduh Detail Event (.xlsx)</strong> untuk mengekspor seluruh baris.
             </div>
         <?php endif; ?>
 

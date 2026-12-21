@@ -1,4 +1,5 @@
 <?php
+date_default_timezone_set('Asia/Jakarta');
 header('Content-Type: application/json');
 
 // Token sederhana agar hanya skrip kantor yang bisa mengirim data
