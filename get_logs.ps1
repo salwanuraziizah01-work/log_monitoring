@@ -5,7 +5,7 @@ param(
     [string]$StartDate = "",
     [string]$EndDate = "",
     [int]$MaxEvents = 25,
-    [string]$CredPath = "C:\Users\ACER\OneDrive\Documents\testing_event\kredensial.xml"
+    [string]$CredPath = "C:\Users\User\Documents\EventLogs"
 )
 
 $ErrorActionPreference = "SilentlyContinue"
