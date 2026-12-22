@@ -14,9 +14,12 @@ $alertDefaults = [
 $logDir = __DIR__ . '/logs';
 $availableDates  = [];
 $availableMonths = [];
+$allLogFiles     = [];
 
 if (is_dir($logDir)) {
-    foreach (glob($logDir . '/log_*.jsonl') as $file) {
+    $allLogFiles = glob($logDir . '/log_*.jsonl') ?: [];
+    rsort($allLogFiles);
+    foreach ($allLogFiles as $file) {
         if (preg_match('/log_(\d{4}-\d{2}-\d{2})\.jsonl$/', basename($file), $m)) {
             $availableDates[] = $m[1];
             $availableMonths[substr($m[1], 0, 7)] = true;
@@ -42,6 +45,13 @@ $selectedHost  = trim($_GET['host'] ?? '');
 $selectedCat   = $_GET['cat'] ?? '';
 $showAll24h    = ($mode === 'daily') && isset($_GET['all24h']) && $_GET['all24h'] === '1';
 $exportType    = $_GET['export'] ?? '';
+
+// Default Detail Log Event: tampilkan SEMUA log dari seluruh file
+$evRange = $_GET['ev_range'] ?? 'all';
+if (!in_array($evRange, ['all', 'period', '12h', '1d', '1w', '1m'], true)) {
+    $evRange = 'all';
+}
+$showRawDup = isset($_GET['raw_dup']) && $_GET['raw_dup'] === '1';
 
 $maxOnHours      = isset($_GET['alert_on']) && is_numeric($_GET['alert_on'])
     ? max(1, min(720, (int)$_GET['alert_on']))
@@ -155,7 +165,6 @@ function xlsxSanitizeSheetName(string $name, int $fallbackIndex): string {
 
 /**
  * Membangun dan mengirim file .xlsx multi-sheet langsung ke browser.
- * Format $sheets: [ ['name' => 'Nama Sheet', 'headers' => [...], 'rows' => [[...], ...]], ... ]
  */
 function outputXlsxDownload(string $filename, array $sheets): void {
     if (!class_exists('ZipArchive')) {
@@ -193,13 +202,11 @@ function outputXlsxDownload(string $filename, array $sheets): void {
         $workbookSheets .= '<sheet name="' . xlsxXmlEscape($sheetName) . '" sheetId="' . $sheetNum . '" r:id="rId' . $sheetNum . '"/>';
         $workbookRels   .= '<Relationship Id="rId' . $sheetNum . '" Type="' . $nsRelDoc . '/worksheet" Target="worksheets/sheet' . $sheetNum . '.xml"/>';
 
-        // Hitung lebar kolom otomatis
         $colWidths = [];
         for ($c = 0; $c < $colCount; $c++) {
             $colWidths[$c] = max(12, mb_strlen((string)$headers[$c]) + 4);
         }
 
-        // Bangun baris header
         $sheetRowsXml = '<row r="1" ht="22" customHeight="1">';
         foreach ($headers as $c => $hVal) {
             $ref = xlsxColLetter($c + 1) . '1';
@@ -208,7 +215,6 @@ function outputXlsxDownload(string $filename, array $sheets): void {
         }
         $sheetRowsXml .= '</row>';
 
-        // Bangun baris data
         $rowNum = 2;
         foreach ($rows as $row) {
             $sheetRowsXml .= '<row r="' . $rowNum . '">';
@@ -394,6 +400,62 @@ function scanRecentHostLastSeen(string $logDir, array $availableDates, int $limi
 
     ksort($knownHosts);
     return $knownHosts;
+}
+
+/**
+ * Memuat seluruh event dari daftar file .jsonl dengan opsi batas waktu & deduplikasi.
+ */
+function loadEventsFromFiles(array $files, ?int $startTs = null, ?int $endTs = null, bool $includeDuplicates = false): array {
+    $events = [];
+    $seen   = [];
+
+    foreach ($files as $file) {
+        if (!is_file($file)) continue;
+
+        $fp = fopen($file, 'r');
+        if (!$fp) continue;
+
+        while (($line = fgets($fp)) !== false) {
+            $line = trim($line);
+            if ($line === '') continue;
+
+            $row = json_decode($line, true);
+            if (!$row || empty($row['hostname'])) continue;
+
+            $host = $row['hostname'];
+            $ip   = $row['client_ip'] ?? '-';
+
+            foreach (($row['events'] ?? []) as $ev) {
+                $time = $ev['time'] ?? '';
+                if ($startTs !== null || $endTs !== null) {
+                    $ts = strtotime($time);
+                    if ($ts === false) continue;
+                    if ($startTs !== null && $ts < $startTs) continue;
+                    if ($endTs !== null && $ts > $endTs) continue;
+                }
+
+                $id = (int)($ev['event_id'] ?? 0);
+                if (!$includeDuplicates) {
+                    $key = $host . '|' . $time . '|' . $id;
+                    if (isset($seen[$key])) continue;
+                    $seen[$key] = true;
+                }
+
+                $events[] = [
+                    'hostname' => $host,
+                    'ip'       => $ip,
+                    'time'     => $time,
+                    'event_id' => $id,
+                    'provider' => $ev['provider'] ?? '-',
+                    'message'  => $ev['message'] ?? '',
+                    'meta'     => mapEvent($id),
+                ];
+            }
+        }
+        fclose($fp);
+    }
+
+    return $events;
 }
 
 /**
@@ -868,7 +930,82 @@ $filteredPcSummary = array_filter($pcSummary, function ($pc) use ($selectedHost)
     return $selectedHost === '' || $pc['hostname'] === $selectedHost;
 });
 
-$filteredEvents = array_values(array_filter($allUniqueEvents, function ($ev) use ($selectedHost, $selectedCat) {
+// =========================================================================
+// SUMBER DATA DETAIL LOG EVENT (DEFAULT: SEMUA LOG DARI SELURUH FILE)
+// =========================================================================
+$evRangeLabels = [
+    'all'    => 'Semua Log (Seluruh File)',
+    'period' => 'Sesuai Periode Rekap',
+    '12h'    => '12 Jam Terakhir',
+    '1d'     => '1 Hari (24 Jam)',
+    '1w'     => '1 Minggu (7 Hari)',
+    '1m'     => '1 Bulan (30 Hari)',
+];
+
+if ($evRange === 'all') {
+    $detailSourceEvents = loadEventsFromFiles($allLogFiles, null, null, $showRawDup);
+    $evRangeWindowNote  = 'Seluruh file log (' . count($allLogFiles) . ' file'
+        . ($showRawDup ? ', termasuk duplikat mentah' : ', deduplikasi otomatis') . ')';
+    $eventExportSlug    = 'semua_log';
+} elseif ($evRange === 'period') {
+    if (!$showRawDup) {
+        $detailSourceEvents = array_values($allUniqueEvents);
+    } else {
+        $periodFiles = array_map(fn($d) => $logDir . '/log_' . basename($d) . '.jsonl', $rangeDates);
+        if ($mode === 'daily' && !$showAll24h) {
+            $pStart = strtotime($selectedDate . ' 00:00:00');
+            $pEnd   = strtotime($selectedDate . ' 23:59:59');
+        } else {
+            $pStart = strtotime($rangeDates[0] . ' 00:00:00');
+            $pEnd   = strtotime($rangeDates[count($rangeDates) - 1] . ' 23:59:59');
+        }
+        $detailSourceEvents = loadEventsFromFiles($periodFiles, $pStart, $pEnd, true);
+    }
+    $evRangeWindowNote = $periodLabel . ($showRawDup ? ' (termasuk duplikat mentah)' : '');
+    $eventExportSlug   = $exportSlug;
+} else {
+    if ($mode === 'monthly') {
+        $refIsToday = ($selectedMonth === date('Y-m'));
+        $lastDayStr = (new DateTimeImmutable($selectedMonth . '-01'))
+            ->modify('last day of this month')
+            ->format('Y-m-d');
+        $evEndTs = $refIsToday ? $nowTs : strtotime($lastDayStr . ' 23:59:59');
+    } else {
+        $refIsToday = ($selectedDate === $todayDate);
+        $evEndTs    = $refIsToday ? $nowTs : strtotime($selectedDate . ' 23:59:59');
+    }
+
+    if ($evRange === '12h') {
+        $evStartTs = $evEndTs - (12 * 3600) + ($refIsToday ? 0 : 1);
+    } elseif ($evRange === '1d') {
+        $evStartTs = $refIsToday
+            ? ($evEndTs - 86400)
+            : strtotime(date('Y-m-d', $evEndTs) . ' 00:00:00');
+    } elseif ($evRange === '1w') {
+        $evStartTs = $refIsToday
+            ? ($evEndTs - (7 * 86400))
+            : strtotime(date('Y-m-d', $evEndTs) . ' -6 days 00:00:00');
+    } else { // 1m
+        $evStartTs = $refIsToday
+            ? ($evEndTs - (30 * 86400))
+            : strtotime(date('Y-m-d', $evEndTs) . ' -29 days 00:00:00');
+    }
+
+    $windowFiles = [];
+    $wStartDt    = new DateTimeImmutable(date('Y-m-d', $evStartTs));
+    $wEndDt      = new DateTimeImmutable(date('Y-m-d', min($nowTs, $evEndTs + 86400)));
+    for ($cur = $wStartDt; $cur <= $wEndDt; $cur = $cur->modify('+1 day')) {
+        $windowFiles[] = $logDir . '/log_' . $cur->format('Y-m-d') . '.jsonl';
+    }
+
+    $detailSourceEvents = loadEventsFromFiles($windowFiles, $evStartTs, $evEndTs, $showRawDup);
+    $evRangeWindowNote  = $evRangeLabels[$evRange]
+        . ' (' . date('Y-m-d H:i', $evStartTs) . ' s/d ' . date('Y-m-d H:i', $evEndTs) . ')'
+        . ($showRawDup ? ' — termasuk duplikat mentah' : '');
+    $eventExportSlug    = $evRange . '_' . date('Ymd', $evStartTs) . '_' . date('Ymd', $evEndTs);
+}
+
+$filteredEvents = array_values(array_filter($detailSourceEvents, function ($ev) use ($selectedHost, $selectedCat) {
     if ($selectedHost !== '' && $ev['hostname'] !== $selectedHost) return false;
     if ($selectedCat !== '' && $ev['meta']['cat'] !== $selectedCat) return false;
     return true;
@@ -881,7 +1018,8 @@ usort($filteredEvents, fn($a, $b) => strcmp($b['time'], $a['time']));
 // =========================================================================
 if ($exportType === 'summary' || $exportType === 'events') {
     $hostSuffix = $selectedHost !== '' ? '_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $selectedHost) : '';
-    $filename   = "powerlog_{$exportType}_{$exportSlug}{$hostSuffix}.xlsx";
+    $slugToUse  = $exportType === 'events' ? $eventExportSlug : $exportSlug;
+    $filename   = "powerlog_{$exportType}_{$slugToUse}{$hostSuffix}.xlsx";
 
     if ($exportType === 'summary') {
         $summaryRows = [];
@@ -1101,9 +1239,9 @@ $stateLabels = [
     'off'   => 'Mati',
 ];
 
-$maxDisplayEvents = 500;
-$displayEvents    = array_slice($filteredEvents, 0, $maxDisplayEvents);
-$dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
+// Tampilkan SEMUA baris event tanpa batasan
+$displayEvents  = $filteredEvents;
+$dailyWindowEnd = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
     ? $dailyResults[$selectedDate]['window_end']
     : time();
 ?>
@@ -1129,9 +1267,12 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
         .btn-outline { background: #fff; color: #334155; border: 1px solid #cbd5e1; }
         .btn-outline:hover { background: #f8fafc; }
         .card { background: #fff; border-radius: 10px; padding: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 20px; }
-        .card-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+        .card-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
         .card-header h2 { margin: 0; font-size: 17px; }
         .card-note { font-size: 12px; color: #64748b; }
+        .detail-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .inline-range-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
+        .inline-range-form select { padding: 7px 10px; font-size: 13px; }
         .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; margin-bottom: 20px; }
         .kpi { background: #fff; border-radius: 10px; padding: 16px 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); border-left: 4px solid #3b82f6; }
         .kpi.green { border-left-color: #16a34a; }
@@ -1205,7 +1346,6 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
         .legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: #475569; }
         .legend-item { display: inline-flex; align-items: center; gap: 6px; }
         .legend-dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
-        .notice { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; padding: 10px 14px; border-radius: 6px; font-size: 13px; margin-bottom: 12px; }
     </style>
 </head>
 <body>
@@ -1232,6 +1372,12 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
     <!-- FILTER & PENGATURAN AMBANG BATAS -->
     <div class="card">
         <form method="GET">
+            <?php if ($evRange !== 'all'): ?>
+                <input type="hidden" name="ev_range" value="<?= e($evRange) ?>">
+            <?php endif; ?>
+            <?php if ($showRawDup): ?>
+                <input type="hidden" name="raw_dup" value="1">
+            <?php endif; ?>
             <div class="filters">
                 <div class="filter-group">
                     <label for="mode">Rentang Rekap</label>
@@ -1349,9 +1495,9 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
             </div>
         </div>
         <div class="kpi slate">
-            <div class="kpi-label">Total Event Terfilter</div>
+            <div class="kpi-label">Total Event Ditampilkan</div>
             <div class="kpi-val"><?= number_format($totalEvents) ?></div>
-            <div class="kpi-sub">Bebas duplikat</div>
+            <div class="kpi-sub"><?= e($evRangeLabels[$evRange]) ?></div>
         </div>
         <div class="kpi red">
             <div class="kpi-label">Mati Mendadak (Crash)</div>
@@ -1625,19 +1771,37 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
     </div>
 
     <!-- DETAIL LOG EVENT -->
-    <div class="card">
+    <div class="card" id="detail-log-event">
         <div class="card-header">
-            <h2>Detail Log Event (<?= number_format(count($filteredEvents)) ?> baris)</h2>
-            <a class="btn btn-outline" href="<?= e(buildQueryUrl(['export' => 'events'])) ?>">
-                &#11015; Unduh Detail Event (.xlsx)
-            </a>
-        </div>
-
-        <?php if (count($filteredEvents) > $maxDisplayEvents): ?>
-            <div class="notice">
-                Menampilkan <?= number_format($maxDisplayEvents) ?> event terbaru dari total <?= number_format(count($filteredEvents)) ?> event agar halaman tetap ringan. Gunakan tombol <strong>Unduh Detail Event (.xlsx)</strong> untuk mengekspor seluruh baris.
+            <div>
+                <h2>Detail Log Event (<?= number_format(count($displayEvents)) ?> baris)</h2>
+                <span class="card-note">Rentang tampil: <?= e($evRangeWindowNote) ?></span>
             </div>
-        <?php endif; ?>
+            <div class="detail-controls">
+                <form method="GET" action="#detail-log-event" class="inline-range-form">
+                    <?php foreach ($_GET as $k => $v): ?>
+                        <?php if ($k === 'ev_range' || $k === 'raw_dup' || $k === 'export' || is_array($v)) continue; ?>
+                        <input type="hidden" name="<?= e((string)$k) ?>" value="<?= e((string)$v) ?>">
+                    <?php endforeach; ?>
+                    <label for="ev_range" style="margin:0;">Rentang Baris:</label>
+                    <select name="ev_range" id="ev_range" onchange="this.form.submit()">
+                        <option value="all"    <?= $evRange === 'all'    ? 'selected' : '' ?>>Semua Log (Seluruh File)</option>
+                        <option value="period" <?= $evRange === 'period' ? 'selected' : '' ?>>Sesuai Periode Rekap</option>
+                        <option value="12h"    <?= $evRange === '12h'    ? 'selected' : '' ?>>12 Jam</option>
+                        <option value="1d"     <?= $evRange === '1d'     ? 'selected' : '' ?>>1 Hari</option>
+                        <option value="1w"     <?= $evRange === '1w'     ? 'selected' : '' ?>>1 Minggu</option>
+                        <option value="1m"     <?= $evRange === '1m'     ? 'selected' : '' ?>>1 Bulan</option>
+                    </select>
+                    <label style="display:inline-flex; align-items:center; gap:5px; margin:0; cursor:pointer; font-weight:500;">
+                        <input type="checkbox" name="raw_dup" value="1" <?= $showRawDup ? 'checked' : '' ?> onchange="this.form.submit()">
+                        Tampilkan duplikat mentah
+                    </label>
+                </form>
+                <a class="btn btn-outline" href="<?= e(buildQueryUrl(['export' => 'events'])) ?>">
+                    &#11015; Unduh Detail Event (.xlsx)
+                </a>
+            </div>
+        </div>
 
         <div class="table-wrap">
             <table>
@@ -1653,7 +1817,7 @@ $dailyWindowEnd   = ($mode === 'daily' && isset($dailyResults[$selectedDate]))
                 </thead>
                 <tbody>
                 <?php if (empty($displayEvents)): ?>
-                    <tr><td colspan="6" class="empty">Tidak ada event yang cocok dengan filter.</td></tr>
+                    <tr><td colspan="6" class="empty">Tidak ada event yang cocok dengan filter dan rentang waktu.</td></tr>
                 <?php else: ?>
                     <?php foreach ($displayEvents as $ev): ?>
                     <tr>
