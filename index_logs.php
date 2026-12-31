@@ -836,18 +836,19 @@ function mapEvent(int $id, string $provider = ''): array {
     }
 
     $map = [
-        12   => ['label' => 'OS Startup',          'cat' => 'startup',  'color' => '#16a34a', 'bg' => '#dcfce7'],
-        6005 => ['label' => 'EventLog Start',      'cat' => 'startup',  'color' => '#15803d', 'bg' => '#dcfce7'],
-        13   => ['label' => 'OS Shutdown',         'cat' => 'shutdown', 'color' => '#475569', 'bg' => '#e2e8f0'],
-        6006 => ['label' => 'EventLog Stop',       'cat' => 'shutdown', 'color' => '#475569', 'bg' => '#e2e8f0'],
-        1074 => ['label' => 'Shutdown/Restart',    'cat' => 'shutdown', 'color' => '#334155', 'bg' => '#e2e8f0'],
-        42   => ['label' => 'Sleep',               'cat' => 'sleep',    'color' => '#b45309', 'bg' => '#fef3c7'],
-        506  => ['label' => 'Modern Standby',      'cat' => 'sleep',    'color' => '#b45309', 'bg' => '#fef3c7'],
-        107  => ['label' => 'Wake from Sleep',     'cat' => 'wake',     'color' => '#0369a1', 'bg' => '#e0f2fe'],
-        507  => ['label' => 'Exit Standby',        'cat' => 'wake',     'color' => '#0369a1', 'bg' => '#e0f2fe'],
-        41   => ['label' => 'Kernel-Power Crash',  'cat' => 'crash',    'color' => '#b91c1c', 'bg' => '#fee2e2'],
-        6008 => ['label' => 'Unexpected Shutdown', 'cat' => 'crash',    'color' => '#b91c1c', 'bg' => '#fee2e2'],
-        6013 => ['label' => 'Uptime Harian',       'cat' => 'uptime',   'color' => '#0f766e', 'bg' => '#ccfbf1'],
+        12   => ['label' => 'OS Startup',           'cat' => 'startup',   'color' => '#16a34a', 'bg' => '#dcfce7'],
+        6005 => ['label' => 'EventLog Start',       'cat' => 'startup',   'color' => '#15803d', 'bg' => '#dcfce7'],
+        13   => ['label' => 'OS Shutdown',          'cat' => 'shutdown',  'color' => '#475569', 'bg' => '#e2e8f0'],
+        6006 => ['label' => 'EventLog Stop',        'cat' => 'shutdown',  'color' => '#475569', 'bg' => '#e2e8f0'],
+        1074 => ['label' => 'Shutdown/Restart',     'cat' => 'shutdown',  'color' => '#334155', 'bg' => '#e2e8f0'],
+        42   => ['label' => 'Sleep',                'cat' => 'sleep',     'color' => '#b45309', 'bg' => '#fef3c7'],
+        506  => ['label' => 'Modern Standby',       'cat' => 'sleep',     'color' => '#b45309', 'bg' => '#fef3c7'],
+        107  => ['label' => 'Wake from Sleep',      'cat' => 'wake',      'color' => '#0369a1', 'bg' => '#e0f2fe'],
+        507  => ['label' => 'Exit Standby',         'cat' => 'wake',      'color' => '#0369a1', 'bg' => '#e0f2fe'],
+        41   => ['label' => 'Kernel-Power Crash',   'cat' => 'crash',     'color' => '#b91c1c', 'bg' => '#fee2e2'],
+        6008 => ['label' => 'Unexpected Shutdown',  'cat' => 'crash',     'color' => '#b91c1c', 'bg' => '#fee2e2'],
+        6013 => ['label' => 'Uptime Harian',        'cat' => 'uptime',    'color' => '#0f766e', 'bg' => '#ccfbf1'],
+        9000 => ['label' => 'PC Aktif (Heartbeat)', 'cat' => 'heartbeat', 'color' => '#4f46e5', 'bg' => '#e0e7ff'],
     ];
     return $map[$id] ?? ['label' => "Event $id", 'cat' => 'other', 'color' => '#6b7280', 'bg' => '#f3f4f6'];
 }
@@ -868,7 +869,7 @@ function mapCategoryToState(string $cat): ?string {
 
 function classifyLastState(array $pc): string {
     $cat = $pc['last_meta']['cat'] ?? '';
-    if ($cat === 'startup' || $cat === 'wake' || $cat === 'uptime') return 'on';
+    if ($cat === 'startup' || $cat === 'wake' || $cat === 'uptime' || $cat === 'heartbeat') return 'on';
     if ($cat === 'sleep') return 'sleep';
     if ($cat === 'shutdown') return 'off';
     if ($cat === 'crash') return 'crash';
@@ -912,6 +913,17 @@ function formatDaysHours(int $seconds): string {
     if ($days > 0 && $hours > 0) return "{$days} hari {$hours} jam";
     if ($days > 0) return "{$days} hari";
     return "{$hours} jam";
+}
+
+function formatTop10Subtitle(string $location, string $user, string $ip = '-'): string {
+    $parts = array_filter(
+        [$location, $user],
+        fn($v) => trim($v) !== '' && trim($v) !== '-'
+    );
+    if (!empty($parts)) {
+        return implode(' · ', $parts);
+    }
+    return 'Belum ada data GLPI' . ($ip !== '' && $ip !== '-' ? " (IP: {$ip})" : '');
 }
 
 function sanitizeSpreadsheetText(string $value): string {
@@ -1139,7 +1151,7 @@ function outputXlsxDownload(string $filename, array $sheets): void {
 }
 
 // =========================================================================
-// PEMBACAAN LOG STREAMING (HEMAT MEMORI UNTUK RIBUAN ASET)
+// PEMBACAAN LOG STREAMING + HEARTBEAT HARIAN (EVENT ID 9000)
 // =========================================================================
 function scanRecentHostLastSeen(string $logDir, array $availableDates, int $limitFiles = 30): array {
     $knownHosts = [];
@@ -1191,8 +1203,9 @@ function loadEventsFromFiles(
     bool $includeDuplicates = false,
     ?callable $enrichAndFilter = null
 ): array {
-    $events = [];
-    $seen   = [];
+    $events     = [];
+    $seen       = [];
+    $heartbeats = [];
 
     foreach ($files as $file) {
         if (!is_file($file)) continue;
@@ -1209,6 +1222,40 @@ function loadEventsFromFiles(
 
             $host = $row['hostname'];
             $ip   = $row['client_ip'] ?? '-';
+            $recv = trim((string)($row['received_at'] ?? ''));
+
+            // Kumpulkan Heartbeat harian (1x per PC per tanggal received_at)
+            if ($recv !== '') {
+                $recvTs = strtotime($recv);
+                if ($recvTs !== false) {
+                    $inRange = true;
+                    if ($startTs !== null && $recvTs < $startTs) $inRange = false;
+                    if ($endTs !== null && $recvTs > $endTs) $inRange = false;
+
+                    if ($inRange) {
+                        $recvDate   = substr($recv, 0, 10);
+                        $hbGroupKey = $host . '|' . $recvDate;
+                        if (!isset($heartbeats[$hbGroupKey])) {
+                            $heartbeats[$hbGroupKey] = [
+                                'hostname'   => $host,
+                                'ip'         => $ip,
+                                'first_recv' => $recv,
+                                'last_recv'  => $recv,
+                                'push_count' => 1,
+                            ];
+                        } else {
+                            $heartbeats[$hbGroupKey]['push_count']++;
+                            if ($recv < $heartbeats[$hbGroupKey]['first_recv']) {
+                                $heartbeats[$hbGroupKey]['first_recv'] = $recv;
+                            }
+                            if ($recv > $heartbeats[$hbGroupKey]['last_recv']) {
+                                $heartbeats[$hbGroupKey]['last_recv'] = $recv;
+                                $heartbeats[$hbGroupKey]['ip']        = $ip;
+                            }
+                        }
+                    }
+                }
+            }
 
             foreach (($row['events'] ?? []) as $ev) {
                 $time = $ev['time'] ?? '';
@@ -1246,6 +1293,31 @@ function loadEventsFromFiles(
             }
         }
         fclose($fp);
+    }
+
+    // Tambahkan 1 baris Heartbeat (Event ID 9000) per PC per hari
+    foreach ($heartbeats as $hb) {
+        $hbItem = [
+            'hostname' => $hb['hostname'],
+            'ip'       => $hb['ip'],
+            'time'     => $hb['first_recv'],
+            'event_id' => 9000,
+            'provider' => 'Monitoring-Heartbeat',
+            'message'  => sprintf(
+                'PC terpantau aktif sejak %s (total %dx push hari ini, terakhir %s).',
+                $hb['first_recv'],
+                $hb['push_count'],
+                $hb['last_recv']
+            ),
+            'meta'     => mapEvent(9000, 'Monitoring-Heartbeat'),
+        ];
+
+        if ($enrichAndFilter !== null) {
+            $hbItem = $enrichAndFilter($hbItem);
+            if ($hbItem === null) continue;
+        }
+
+        $events[] = $hbItem;
     }
 
     return $events;
@@ -1295,27 +1367,37 @@ function processSingleDay(string $date, string $logDir, bool $showAll24h = false
 
             $host = $row['hostname'];
             $ip   = $row['client_ip'] ?? '-';
-            $recv = $row['received_at'] ?? '-';
+            $recv = trim((string)($row['received_at'] ?? '-'));
 
             if (!isset($pcData[$host])) {
                 $pcData[$host] = [
-                    'hostname'    => $host,
-                    'client_ip'   => $ip,
-                    'last_report' => $recv,
-                    'first_time'  => null,
-                    'last_time'   => null,
-                    'last_status' => '-',
-                    'last_meta'   => null,
-                    'crash_count' => 0,
-                    'event_count' => 0,
-                    'on_sec'      => 0,
-                    'sleep_sec'   => 0,
-                    'off_sec'     => 0,
-                    'segments'    => [],
+                    'hostname'     => $host,
+                    'client_ip'    => $ip,
+                    'first_report' => (strpos($recv, $date) === 0) ? $recv : null,
+                    'last_report'  => $recv,
+                    'push_count'   => 1,
+                    'first_time'   => null,
+                    'last_time'    => null,
+                    'last_status'  => '-',
+                    'last_meta'    => null,
+                    'crash_count'  => 0,
+                    'event_count'  => 0,
+                    'on_sec'       => 0,
+                    'sleep_sec'    => 0,
+                    'off_sec'      => 0,
+                    'segments'     => [],
                 ];
-            } elseif ($recv > $pcData[$host]['last_report']) {
-                $pcData[$host]['last_report'] = $recv;
-                $pcData[$host]['client_ip']   = $ip;
+            } else {
+                $pcData[$host]['push_count']++;
+                if (strpos($recv, $date) === 0) {
+                    if ($pcData[$host]['first_report'] === null || $recv < $pcData[$host]['first_report']) {
+                        $pcData[$host]['first_report'] = $recv;
+                    }
+                }
+                if ($recv > $pcData[$host]['last_report']) {
+                    $pcData[$host]['last_report'] = $recv;
+                    $pcData[$host]['client_ip']   = $ip;
+                }
             }
 
             foreach (($row['events'] ?? []) as $ev) {
@@ -1352,7 +1434,17 @@ function processSingleDay(string $date, string $logDir, bool $showAll24h = false
                 if ($pcData[$host]['first_time'] === null || $time < $pcData[$host]['first_time']) {
                     $pcData[$host]['first_time'] = $time;
                 }
-                if ($pcData[$host]['last_time'] === null || $time > $pcData[$host]['last_time']) {
+
+                // Prioritaskan event daya asli untuk Status Terakhir
+                $isHeartbeat    = ($meta['cat'] === 'heartbeat');
+                $curIsHeartbeat = ($pcData[$host]['last_meta'] !== null && $pcData[$host]['last_meta']['cat'] === 'heartbeat');
+                if (!$isHeartbeat) {
+                    if ($pcData[$host]['last_time'] === null || $curIsHeartbeat || $time > $pcData[$host]['last_time']) {
+                        $pcData[$host]['last_time']   = $time;
+                        $pcData[$host]['last_status'] = $meta['label'];
+                        $pcData[$host]['last_meta']   = $meta;
+                    }
+                } elseif ($pcData[$host]['last_meta'] === null) {
                     $pcData[$host]['last_time']   = $time;
                     $pcData[$host]['last_status'] = $meta['label'];
                     $pcData[$host]['last_meta']   = $meta;
@@ -1373,6 +1465,47 @@ function processSingleDay(string $date, string $logDir, bool $showAll24h = false
         }
         fclose($fp);
     }
+
+    // Sisipkan 1 baris Heartbeat (Event ID 9000) per PC yang melapor pada tanggal ini
+    $hbMeta = mapEvent(9000, 'Monitoring-Heartbeat');
+    foreach ($pcData as $host => &$pc) {
+        $hbTime = $pc['first_report'];
+        if ($hbTime === null && strpos($pc['last_report'], $date) === 0) {
+            $hbTime = $pc['last_report'];
+        }
+        if ($hbTime !== null) {
+            $hbKey = $host . '|' . $hbTime . '|9000';
+            if (!isset($seenCountKeys[$hbKey])) {
+                $seenCountKeys[$hbKey] = true;
+                $pc['event_count']++;
+                if ($pc['first_time'] === null || $hbTime < $pc['first_time']) {
+                    $pc['first_time'] = $hbTime;
+                }
+                if ($pc['last_meta'] === null) {
+                    $pc['last_time']   = $hbTime;
+                    $pc['last_status'] = $hbMeta['label'];
+                    $pc['last_meta']   = $hbMeta;
+                }
+                if ($keepEvents) {
+                    $uniqueEvents[$hbKey] = [
+                        'hostname' => $host,
+                        'ip'       => $pc['client_ip'],
+                        'time'     => $hbTime,
+                        'event_id' => 9000,
+                        'provider' => 'Monitoring-Heartbeat',
+                        'message'  => sprintf(
+                            'PC terpantau aktif sejak %s (total %dx push hari ini, terakhir %s).',
+                            $hbTime,
+                            $pc['push_count'],
+                            $pc['last_report']
+                        ),
+                        'meta'     => $hbMeta,
+                    ];
+                }
+            }
+        }
+    }
+    unset($pc);
 
     $eventsByHost = [];
     foreach ($allEventsRaw as $ev) {
@@ -1648,11 +1781,24 @@ foreach ($dailyResults as $d => $res) {
             if ($dayPc['first_time'] !== null && ($pc['first_time'] === null || $dayPc['first_time'] < $pc['first_time'])) {
                 $pc['first_time'] = $dayPc['first_time'];
             }
-            if ($dayPc['last_time'] !== null && ($pc['last_time'] === null || $dayPc['last_time'] > $pc['last_time'])) {
-                $pc['last_time']   = $dayPc['last_time'];
-                $pc['last_status'] = $dayPc['last_status'];
-                $pc['last_meta']   = $dayPc['last_meta'];
+
+            // Prioritaskan event daya asli untuk Status Terakhir lintas hari; gunakan Heartbeat jika belum ada event daya
+            if ($dayPc['last_time'] !== null && $dayPc['last_meta'] !== null) {
+                $dayIsHb = ($dayPc['last_meta']['cat'] === 'heartbeat');
+                $curIsHb = ($pc['last_meta'] !== null && $pc['last_meta']['cat'] === 'heartbeat');
+                if (!$dayIsHb) {
+                    if ($pc['last_time'] === null || $curIsHb || $dayPc['last_time'] > $pc['last_time']) {
+                        $pc['last_time']   = $dayPc['last_time'];
+                        $pc['last_status'] = $dayPc['last_status'];
+                        $pc['last_meta']   = $dayPc['last_meta'];
+                    }
+                } elseif ($pc['last_meta'] === null || ($curIsHb && $dayPc['last_time'] > $pc['last_time'])) {
+                    $pc['last_time']   = $dayPc['last_time'];
+                    $pc['last_status'] = $dayPc['last_status'];
+                    $pc['last_meta']   = $dayPc['last_meta'];
+                }
             }
+
             if ($mode === 'daily') {
                 $pc['segments'] = $dayPc['segments'];
             }
@@ -2012,6 +2158,7 @@ foreach ($knownHostsLastSeen as $host => $info) {
     $elapsed    = max(0, $nowTs - $info['last_report_ts']);
     $topStale[] = [
         'hostname'      => $host,
+        'client_ip'     => $info['client_ip'],
         'glpi_user'     => $info['glpi_user'],
         'glpi_location' => $info['glpi_location'],
         'last_report'   => $info['last_report'],
@@ -2473,11 +2620,11 @@ $powerDurations    = [];
 $pieDurationTotals = ['on' => 0.0, 'sleep' => 0.0, 'off' => 0.0];
 
 $pieLastStatus = [
-    'on'    => ['key' => 'on',    'label' => 'Nyala (Startup/Wake/Uptime)', 'value' => 0, 'color' => '#22c55e'],
-    'sleep' => ['key' => 'sleep', 'label' => 'Sleep / Standby',             'value' => 0, 'color' => '#f59e0b'],
-    'off'   => ['key' => 'off',   'label' => 'Mati (Shutdown)',             'value' => 0, 'color' => '#475569'],
-    'crash' => ['key' => 'crash', 'label' => 'Crash Terakhir',              'value' => 0, 'color' => '#dc2626'],
-    'other' => ['key' => 'other', 'label' => 'Lainnya / Tanpa Event',       'value' => 0, 'color' => '#94a3b8'],
+    'on'    => ['key' => 'on',    'label' => 'Nyala (Startup/Wake/Aktif)', 'value' => 0, 'color' => '#22c55e'],
+    'sleep' => ['key' => 'sleep', 'label' => 'Sleep / Standby',            'value' => 0, 'color' => '#f59e0b'],
+    'off'   => ['key' => 'off',   'label' => 'Mati (Shutdown)',            'value' => 0, 'color' => '#475569'],
+    'crash' => ['key' => 'crash', 'label' => 'Crash Terakhir',             'value' => 0, 'color' => '#dc2626'],
+    'other' => ['key' => 'other', 'label' => 'Lainnya / Tanpa Event',      'value' => 0, 'color' => '#94a3b8'],
 ];
 $pieOnBuckets = [
     'b0' => ['key' => 'b0', 'label' => '0% (Mati Terus)', 'value' => 0, 'color' => '#475569'],
@@ -2693,7 +2840,7 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         .user-input { min-width: 190px; }
         .search-input { min-width: 230px; flex: 1; max-width: 380px; }
         .adv-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: #2563eb; color: #fff; font-size: 11px; font-weight: 700; }
-        .adv-panel { margin-top: 12px; padding-top: 12px; border-top: 1px dashed #cbd5e1; background: #f8fafc; padding: 12px 14px; border-radius: 8px; }
+        .adv-panel { margin-top: 12px; border-top: 1px dashed #cbd5e1; background: #f8fafc; padding: 12px 14px; border-radius: 8px; }
         .adv-section-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: #64748b; margin: 0 0 8px; }
         .adv-divider { border: none; border-top: 1px solid #e2e8f0; margin: 12px 0; }
 
@@ -2822,7 +2969,7 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         .pie-legend-pct { font-weight: 400; color: #64748b; margin-left: 4px; }
         .pie-dot { width: 11px; height: 11px; border-radius: 3px; flex-shrink: 0; display: inline-block; }
 
-        .top10-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+        .top10-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
         .top10-panel { border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; background: #fff; }
         .top10-head { padding: 10px 14px; font-size: 13.5px; font-weight: 700; border-bottom: 1px solid #e2e8f0; background: #f8fafc; display: flex; justify-content: space-between; align-items: center; }
         .top10-list { list-style: none; margin: 0; padding: 0; }
@@ -2830,7 +2977,7 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         .top10-item:last-child { border-bottom: none; }
         .top10-rank { width: 20px; font-weight: 700; color: #64748b; flex-shrink: 0; }
         .top10-info { flex: 1; min-width: 0; }
-        .top10-sub { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .top10-sub { font-size: 11px; line-height: 1.4; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
         /* Timeline Styles */
         .timeline-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
@@ -2863,6 +3010,85 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         @keyframes spin { to { transform: rotate(360deg); } }
         .loading-title { font-size: 14px; font-weight: 700; color: #0f172a; }
         .loading-sub { font-size: 12px; color: #64748b; margin-top: 2px; }
+
+        /* ===================================================================== */
+        /* RESPONSIF LAYAR HP (MAX 640px)                                        */
+        /* ===================================================================== */
+        @media (max-width: 640px) {
+            body { padding: 10px; }
+            h1 { font-size: 18px; }
+            .subtitle { font-size: 12px; line-height: 1.45; }
+            .card { padding: 12px; border-radius: 8px; margin-bottom: 12px; }
+            .card-header { gap: 8px; margin-bottom: 10px; }
+            .card-header h2 { font-size: 15px; }
+            .card-note { font-size: 11.5px; line-height: 1.4; }
+
+            /* KPI jadi 2 kolom ringkas agar tidak terlalu panjang ke bawah */
+            .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+            .kpi { padding: 10px 12px; }
+            .kpi-label { font-size: 10px; }
+            .kpi-val { font-size: 18px; }
+            .kpi-sub { font-size: 10.5px; }
+
+            /* Tab navigasi tetap 1 baris (bisa digeser horizontal) */
+            .tab-bar {
+                flex-wrap: nowrap;
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+                scrollbar-width: none;
+                gap: 4px;
+                margin-bottom: 12px;
+            }
+            .tab-bar::-webkit-scrollbar { display: none; }
+            .tab-btn {
+                flex-shrink: 0;
+                padding: 8px 11px;
+                font-size: 12.5px;
+                white-space: nowrap;
+            }
+
+            /* Bar filter & toolbar detail log jadi rapi penuh selebar layar */
+            .filters, .export-actions { width: 100%; }
+            .filter-group { width: 100%; }
+            .filter-group select,
+            .filter-group input[type="text"],
+            .user-input { width: 100%; max-width: none; font-size: 13px; }
+            .month-row { width: 100%; }
+            .month-row select { flex: 1; max-width: none; }
+
+            .table-toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+            .inline-form { width: 100%; gap: 6px; }
+            .inline-form select { flex: 1; min-width: 0; max-width: none; font-size: 12.5px; }
+            .search-input { min-width: 0; width: 100%; max-width: none; flex: 1; font-size: 12.5px; }
+            .export-actions .btn { flex: 1; justify-content: center; }
+
+            /* Tabel lebih lega & tulisan tidak patah aneh di layar sempit */
+            .table-wrap { max-height: 480px; -webkit-overflow-scrolling: touch; }
+            table { font-size: 12px; }
+            th, td { padding: 7px 8px; }
+
+            /* Matikan sticky-col di HP agar Hostname tidak menimpa Waktu Event saat digeser */
+            th.sticky-col, td.sticky-col {
+                position: static;
+                box-shadow: none;
+                white-space: nowrap;
+            }
+
+            /* Cegah baris jadi terlalu tinggi kosong akibat teks Keterangan panjang */
+            .msg { min-width: 220px; max-width: 280px; font-size: 11.5px; }
+            .msg-short {
+                display: -webkit-box;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+            }
+            .glpi-cell { min-width: 110px; max-width: 160px; font-size: 11.5px; }
+
+            /* Pagination & Alert di HP */
+            .pagination-bar { flex-direction: column; align-items: flex-start; gap: 8px; font-size: 12px; }
+            .page-btn { min-width: 28px; height: 28px; padding: 0 7px; font-size: 12px; }
+            .alert-meta-right { text-align: left; min-width: 0; width: 100%; border-top: 1px dashed #e2e8f0; padding-top: 6px; }
+        }
     </style>
 </head>
 <body>
@@ -3049,12 +3275,13 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                         <label for="cat">Kategori Event</label>
                         <select name="cat" id="cat">
                             <option value="">Semua Kategori</option>
-                            <option value="startup"  <?= $selectedCat === 'startup'  ? 'selected' : '' ?>>Startup (12, 6005)</option>
-                            <option value="shutdown" <?= $selectedCat === 'shutdown' ? 'selected' : '' ?>>Shutdown (13, 6006, 1074)</option>
-                            <option value="sleep"    <?= $selectedCat === 'sleep'    ? 'selected' : '' ?>>Sleep / Standby (42, 506)</option>
-                            <option value="wake"     <?= $selectedCat === 'wake'     ? 'selected' : '' ?>>Wake / Bangun (1, 107, 507)</option>
-                            <option value="crash"    <?= $selectedCat === 'crash'    ? 'selected' : '' ?>>Crash / Mati Mendadak (41, 6008)</option>
-                            <option value="uptime"   <?= $selectedCat === 'uptime'   ? 'selected' : '' ?>>Uptime Harian (6013)</option>
+                            <option value="startup"   <?= $selectedCat === 'startup'   ? 'selected' : '' ?>>Startup (12, 6005)</option>
+                            <option value="shutdown"  <?= $selectedCat === 'shutdown'  ? 'selected' : '' ?>>Shutdown (13, 6006, 1074)</option>
+                            <option value="sleep"     <?= $selectedCat === 'sleep'     ? 'selected' : '' ?>>Sleep / Standby (42, 506)</option>
+                            <option value="wake"      <?= $selectedCat === 'wake'      ? 'selected' : '' ?>>Wake / Bangun (1, 107, 507)</option>
+                            <option value="crash"     <?= $selectedCat === 'crash'     ? 'selected' : '' ?>>Crash / Mati Mendadak (41, 6008)</option>
+                            <option value="uptime"    <?= $selectedCat === 'uptime'    ? 'selected' : '' ?>>Uptime Harian (6013)</option>
+                            <option value="heartbeat" <?= $selectedCat === 'heartbeat' ? 'selected' : '' ?>>Heartbeat / Aktif Harian (9000)</option>
                         </select>
                     </div>
 
@@ -3383,13 +3610,14 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                     <?php else: ?>
                         <ul class="top10-list">
                             <?php foreach ($topCrash as $i => $item): ?>
+                                <?php $subText = formatTop10Subtitle($item['glpi_location'] ?? '-', $item['glpi_user'] ?? '-', $item['client_ip'] ?? '-'); ?>
                                 <li class="top10-item">
                                     <span class="top10-rank"><?= $i + 1 ?>.</span>
                                     <div class="top10-info">
                                         <a class="host-link js-load" href="<?= e(buildQueryUrl(['tab' => 'events', 'host' => $item['hostname'], 'cat' => 'crash', 'ev_page' => 1, 'export' => null, 'refresh_glpi' => null])) ?>">
                                             <?= e($item['hostname']) ?>
                                         </a>
-                                        <div class="top10-sub"><?= e($item['glpi_location']) ?> · <?= e($item['glpi_user']) ?></div>
+                                        <div class="top10-sub" title="<?= e($subText) ?>"><?= e($subText) ?></div>
                                     </div>
                                     <span class="badge badge-danger"><?= $item['crash_count'] ?>x</span>
                                 </li>
@@ -3409,14 +3637,17 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                     <?php else: ?>
                         <ul class="top10-list">
                             <?php foreach ($topUptime as $i => $item): ?>
-                                <?php $isOver = $item['max_on_streak_sec'] >= $maxOnThresholdSec; ?>
+                                <?php
+                                    $isOver  = $item['max_on_streak_sec'] >= $maxOnThresholdSec;
+                                    $subText = formatTop10Subtitle($item['glpi_location'] ?? '-', $item['glpi_user'] ?? '-', $item['client_ip'] ?? '-');
+                                ?>
                                 <li class="top10-item">
                                     <span class="top10-rank"><?= $i + 1 ?>.</span>
                                     <div class="top10-info">
                                         <a class="host-link js-load" href="<?= e(buildQueryUrl(['tab' => 'summary', 'host' => $item['hostname'], 'pc_page' => 1, 'export' => null, 'refresh_glpi' => null])) ?>">
                                             <?= e($item['hostname']) ?>
                                         </a>
-                                        <div class="top10-sub"><?= e($item['glpi_location']) ?> · <?= e($item['glpi_user']) ?></div>
+                                        <div class="top10-sub" title="<?= e($subText) ?>"><?= e($subText) ?></div>
                                     </div>
                                     <span class="badge <?= $isOver ? 'badge-warning' : '' ?>" style="<?= $isOver ? '' : 'background:#f1f5f9; color:#334155;' ?>">
                                         <?= formatDuration($item['max_on_streak_sec']) ?>
@@ -3438,14 +3669,19 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                     <?php else: ?>
                         <ul class="top10-list">
                             <?php foreach ($topStale as $i => $item): ?>
-                                <?php $isStale = $item['elapsed_sec'] >= $staleThresholdSec; ?>
+                                <?php
+                                    $isStale   = $item['elapsed_sec'] >= $staleThresholdSec;
+                                    $staleLoc  = trim((string)($item['glpi_location'] ?? ''));
+                                    $staleSub  = ($staleLoc !== '' && $staleLoc !== '-' ? $staleLoc . ' · ' : '')
+                                        . 'Push: ' . $item['last_report'];
+                                ?>
                                 <li class="top10-item">
                                     <span class="top10-rank"><?= $i + 1 ?>.</span>
                                     <div class="top10-info">
                                         <a class="host-link js-load" href="<?= e(buildQueryUrl(['tab' => 'events', 'host' => $item['hostname'], 'ev_range' => '1m', 'ev_page' => 1, 'export' => null, 'refresh_glpi' => null])) ?>">
                                             <?= e($item['hostname']) ?>
                                         </a>
-                                        <div class="top10-sub"><?= e($item['glpi_location']) ?> · Push: <?= e($item['last_report']) ?></div>
+                                        <div class="top10-sub" title="<?= e($staleSub) ?>"><?= e($staleSub) ?></div>
                                     </div>
                                     <span class="badge <?= $isStale ? 'badge-stale' : 'badge-ok' ?>">
                                         <?= formatDaysHours($item['elapsed_sec']) ?>
@@ -3619,7 +3855,7 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                     <?php endforeach; ?>
                     <input type="hidden" name="tab" value="summary">
                     <input type="hidden" name="pc_page" value="1">
-                    <input type="text" name="pc_q" class="search-input" value="<?= e($pcQuery) ?>" placeholder="Cari di rekap: hostname, IP, user, location, group...">
+                    <input type="text" name="pc_q" class="search-input" value="<?= e($pcQuery) ?>" placeholder="Cari host, IP, user, lokasi...">
                     <button type="submit" class="btn btn-primary btn-sm">Cari</button>
                     <?php if ($pcQuery !== ''): ?>
                         <a class="btn btn-outline btn-sm js-load" href="<?= e(buildQueryUrl(['tab' => 'summary', 'pc_q' => null, 'pc_page' => 1])) ?>">Reset</a>
@@ -3786,7 +4022,7 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                     <?php endforeach; ?>
                     <input type="hidden" name="tab" value="events">
                     <input type="hidden" name="ev_page" value="1">
-                    <input type="text" name="ev_q" class="search-input" value="<?= e($evQuery) ?>" placeholder="Cari event: waktu, hostname, IP, user, location, Event ID, keterangan...">
+                    <input type="text" name="ev_q" class="search-input" value="<?= e($evQuery) ?>" placeholder="Cari host, IP, user, Event ID...">
                     <button type="submit" class="btn btn-primary btn-sm">Cari</button>
                     <?php if ($evQuery !== ''): ?>
                         <a class="btn btn-outline btn-sm js-load" href="<?= e(buildQueryUrl(['tab' => 'events', 'ev_q' => null, 'ev_page' => 1])) ?>">Reset</a>
@@ -3830,9 +4066,9 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
                     <?php else: ?>
                         <?php foreach ($pagedEvents as $ev): ?>
                         <?php
-                            $fullMsg    = trim((string)($ev['message'] ?? ''));
-                            $isLongMsg  = mb_strlen($fullMsg) > 180 || strpos($fullMsg, "\n") !== false;
-                            $shortMsg   = $isLongMsg ? mb_strimwidth(preg_replace('/\s+/', ' ', $fullMsg), 0, 180, '...') : $fullMsg;
+                            $fullMsg   = trim((string)($ev['message'] ?? ''));
+                            $isLongMsg = mb_strlen($fullMsg) > 180 || strpos($fullMsg, "\n") !== false;
+                            $shortMsg  = $isLongMsg ? mb_strimwidth(preg_replace('/\s+/', ' ', $fullMsg), 0, 180, '...') : $fullMsg;
                         ?>
                         <tr>
                             <td style="white-space:nowrap;"><?= e($ev['time']) ?></td>
@@ -3893,10 +4129,8 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         overlay.setAttribute('aria-hidden', 'true');
     }
 
-    // Pastikan overlay tidak tersangkut saat navigasi Back/Forward browser
     window.addEventListener('pageshow', hideLoading);
 
-    // Form submit & auto-submit select/checkbox
     document.querySelectorAll('form').forEach(form => {
         form.addEventListener('submit', function () {
             showLoading(
@@ -3918,7 +4152,6 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         });
     });
 
-    // Tautan navigasi internal (kecuali ekspor .xlsx & klik tab baru)
     document.addEventListener('click', function (evt) {
         const link = evt.target.closest('a');
         if (!link) return;
@@ -3985,7 +4218,7 @@ $hasTopUnitData = !empty($topUnitPayload['location']) || !empty($topUnitPayload[
         eventsTab.addEventListener('click', function (evt) {
             const btn = evt.target.closest('.msg-toggle-btn');
             if (!btn) return;
-            const cell  = btn.closest('.msg');
+            const cell = btn.closest('.msg');
             if (!cell) return;
             const shortEl = cell.querySelector('.msg-short');
             const fullEl  = cell.querySelector('.msg-full');
